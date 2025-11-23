@@ -43,6 +43,7 @@ export interface UniverseConfig {
   visualMode: VisualMode;
   interactionMatrix: InteractionRule[]; // The "Code" of the universe
   zoom: number; // Camera zoom level
+  decayRate: number; // How fast particles die (Entropy)
 }
 
 export interface ArchitectDecision {

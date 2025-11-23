@@ -17,6 +17,7 @@ const INITIAL_CONFIG: UniverseConfig = {
   spawnRate: 1,
   visualMode: VisualMode.NEON,
   zoom: 1,
+  decayRate: 0.002, // Default decay
   interactionMatrix: [
     { source: EntityType.SEEKER, target: EntityType.WANDERER, action: 'ATTRACT', strength: 0.05 },
     { source: EntityType.WANDERER, target: EntityType.WANDERER, action: 'REPEL', strength: 0.01 },
@@ -107,10 +108,28 @@ const UniverseCanvas: React.FC<UniverseCanvasProps> = ({
 
     switch (decision.event) {
       case 'BIG_BANG':
-        particles.current.forEach(p => {
-          p.vx = (p.x - w/2) * 0.1;
-          p.vy = (p.y - h/2) * 0.1;
-        });
+        particles.current = [];
+        // Spawn highly concentrated cluster at center
+        for(let i=0; i<150; i++) {
+            const angle = Math.random() * Math.PI * 2;
+            const dist = Math.random() * 10; // Singularity
+            const speed = Math.random() * 20 + 5; // Explosion
+            particles.current.push({
+                id: uuid(),
+                x: w/2 + Math.cos(angle) * dist,
+                y: h/2 + Math.sin(angle) * dist,
+                vx: Math.cos(angle) * speed,
+                vy: Math.sin(angle) * speed,
+                radius: Math.random() * 3 + 1,
+                color: config.current.colorPalette[Math.floor(Math.random() * config.current.colorPalette.length)],
+                type: Object.values(EntityType)[Math.floor(Math.random() * 4)] as EntityType,
+                life: 1.0,
+                maxSpeed: 10,
+                connections: []
+            });
+        }
+        config.current.decayRate = 0.002; // Reset entropy
+        config.current.friction = 0.98; // Low friction for expansion
         break;
       case 'CRYSTALLIZE':
         particles.current.forEach(p => {
@@ -122,6 +141,7 @@ const UniverseCanvas: React.FC<UniverseCanvasProps> = ({
       case 'HEAT_DEATH':
         particles.current.forEach(p => { p.vx *= 0.5; p.vy *= 0.5; });
         config.current.spawnRate = 0;
+        config.current.decayRate = 0.05; // Accelerate death
         break;
       case 'SCRAMBLE_PHYSICS':
         particles.current.forEach(p => {
@@ -158,6 +178,17 @@ const UniverseCanvas: React.FC<UniverseCanvasProps> = ({
       const h = canvas.height;
       const c = config.current;
       timeRef.current += 0.01;
+
+      // Stats Update (Throttled ~1 sec)
+      if (Math.floor(timeRef.current * 100) % 100 === 0) {
+        const stats = {
+            particleCount: particles.current.length,
+            structureCount: Math.floor(particles.current.reduce((acc, p) => acc + p.connections.length, 0) / 3),
+            energy: particles.current.reduce((acc, p) => acc + Math.abs(p.vx) + Math.abs(p.vy), 0),
+            elapsedTime: Math.floor(timeRef.current)
+        };
+        onStatsUpdate(stats);
+      }
 
       // Auto-Evolve Check
       const now = Date.now();
@@ -201,6 +232,11 @@ const UniverseCanvas: React.FC<UniverseCanvasProps> = ({
         const p1 = particles.current[i];
         p1.connections = []; // Reset visual connections
 
+        // Life Decay
+        // Base decay + penalty for high movement energy
+        const energyBurn = (Math.abs(p1.vx) + Math.abs(p1.vy)) * 0.0005;
+        p1.life -= (c.decayRate + energyBurn);
+
         // Apply Friction & Gravity
         p1.vx *= c.friction;
         p1.vy *= c.friction;
@@ -215,6 +251,8 @@ const UniverseCanvas: React.FC<UniverseCanvasProps> = ({
             // Gentle steering towards AI focus
             p1.vx += dxCursor * 0.0002;
             p1.vy += dyCursor * 0.0002;
+            // Being near the architect restores a bit of life
+            p1.life = Math.min(1.0, p1.life + 0.005);
         }
 
         // Screen Wrap
@@ -259,15 +297,19 @@ const UniverseCanvas: React.FC<UniverseCanvasProps> = ({
                 connectionMap.get(p1.id)?.push(p2);
 
                 // Draw Line
-                ctx.beginPath();
-                ctx.moveTo(p1.x, p1.y);
-                ctx.lineTo(p2.x, p2.y);
-                const alpha = 1 - (dist / c.connectionDistance);
-                ctx.strokeStyle = c.visualMode === VisualMode.NEON 
-                    ? `rgba(255,255,255,${alpha * 0.5})` 
-                    : `rgba(100,100,100,${alpha * 0.2})`;
-                ctx.lineWidth = c.visualMode === VisualMode.WIREFRAME ? 0.5 : 1;
-                ctx.stroke();
+                // Check if life is low, fade connection
+                const minLife = Math.min(p1.life, p2.life);
+                if (minLife > 0.1) {
+                    ctx.beginPath();
+                    ctx.moveTo(p1.x, p1.y);
+                    ctx.lineTo(p2.x, p2.y);
+                    const alpha = (1 - (dist / c.connectionDistance)) * minLife;
+                    ctx.strokeStyle = c.visualMode === VisualMode.NEON 
+                        ? `rgba(255,255,255,${alpha * 0.5})` 
+                        : `rgba(100,100,100,${alpha * 0.2})`;
+                    ctx.lineWidth = c.visualMode === VisualMode.WIREFRAME ? 0.5 : 1;
+                    ctx.stroke();
+                }
             }
         }
       }
@@ -278,6 +320,7 @@ const UniverseCanvas: React.FC<UniverseCanvasProps> = ({
       if (c.visualMode !== VisualMode.GLYPH) {
           ctx.lineWidth = 0;
           particles.current.forEach(p1 => {
+              if (p1.life < 0.2) return; // Dying particles don't form strong structures
               const neighbors = connectionMap.get(p1.id);
               if (!neighbors) return;
               
@@ -296,12 +339,15 @@ const UniverseCanvas: React.FC<UniverseCanvasProps> = ({
                           ctx.lineTo(p3.x, p3.y);
                           ctx.closePath();
                           
+                          // Average life for opacity
+                          const avgLife = (p1.life + p2.life + p3.life) / 3;
+
                           if (c.visualMode === VisualMode.ORGANIC) {
-                              ctx.fillStyle = `${p1.color}22`; // Low hex opacity
+                              ctx.fillStyle = `${p1.color}${Math.floor(avgLife * 30).toString(16).padStart(2, '0')}`; 
                           } else if (c.visualMode === VisualMode.NEON) {
-                              ctx.fillStyle = `${p1.color}11`;
+                              ctx.fillStyle = `${p1.color}${Math.floor(avgLife * 20).toString(16).padStart(2, '0')}`;
                           } else if (c.visualMode === VisualMode.WIREFRAME) {
-                             ctx.fillStyle = 'rgba(0,0,0,0.5)';
+                             ctx.fillStyle = `rgba(0,0,0,${avgLife * 0.5})`;
                           }
                           ctx.fill();
                       }
@@ -313,6 +359,9 @@ const UniverseCanvas: React.FC<UniverseCanvasProps> = ({
 
       // --- 5. Draw Particles ---
       particles.current.forEach(p => {
+        if (p.life <= 0) return;
+        ctx.globalAlpha = Math.max(0, p.life); // Fading effect
+        
         ctx.beginPath();
         if (c.visualMode === VisualMode.GLYPH) {
             ctx.fillStyle = p.color;
@@ -325,12 +374,13 @@ const UniverseCanvas: React.FC<UniverseCanvasProps> = ({
             
             // Glow for neon
             if (c.visualMode === VisualMode.NEON) {
-                ctx.shadowBlur = 10;
+                ctx.shadowBlur = 10 * p.life;
                 ctx.shadowColor = p.color;
                 ctx.fill();
                 ctx.shadowBlur = 0;
             }
         }
+        ctx.globalAlpha = 1.0; // Reset
       });
 
       // Draw AI Cursor
